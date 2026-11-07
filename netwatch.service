@@ -1,0 +1,15 @@
+[Unit]
+Description=Netwatch — журнал подключений (сеть, Wi-Fi, Bluetooth, USB, HID)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=__INSTALL_DIR__
+ExecStart=/bin/bash __INSTALL_DIR__/netwatch.sh __INSTALL_DIR__ 3
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
