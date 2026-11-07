@@ -1,0 +1,11 @@
+[Unit]
+Description=Автоперезапуск netwatch после остановки или падения
+
+[Timer]
+# Если netwatch неактивен дольше 15 секунд — запустить его снова.
+Unit=netwatch.service
+OnUnitInactiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

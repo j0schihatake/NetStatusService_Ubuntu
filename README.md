@@ -14,7 +14,8 @@
 - **уведомления в Ubuntu** через `notify-send` с человекочитаемым текстом;
 - **не беспокоит** при включённом Do Not Disturb и когда активное окно в полноэкранном режиме (игра/видео);
 - **месячная ротация**: в начале месяца журналы уезжают в `archive/*.log.gz`, хранятся 3 месяца (настраивается);
-- работает как **systemd-сервис**: автозапуск при входе, перезапуск при падении.
+- работает как **systemd-сервис**: автозапуск при входе, перезапуск при падении;
+- **автоперезапуск**: `Restart=always` в unit + таймер `netwatch-keeper.timer`, который поднимает сервис через 15 секунд после остановки.
 
 ## Требования
 
@@ -49,6 +50,24 @@ tail -f netwatch.log
 ```bash
 sudo loginctl enable-linger $USER
 ```
+
+## Автоперезапуск
+
+- Процесс упал — systemd поднимает его через 5 секунд (`Restart=always`, `RestartSec=5`).
+- Сервис кто-то остановил вручную (`systemctl --user stop netwatch`) или убил процесс — таймер `netwatch-keeper.timer` через 15 секунд снова запускает его (`OnUnitInactiveSec=15s`).
+- Остановить по-настоящему (например, на время работ) нужно вместе с таймером:
+
+  ```bash
+  systemctl --user disable --now netwatch-keeper.timer netwatch
+  ```
+
+  включить обратно:
+
+  ```bash
+  systemctl --user enable --now netwatch netwatch-keeper.timer
+  ```
+
+- Проверить таймер: `systemctl --user list-timers netwatch-keeper`.
 
 ## Уведомления
 
