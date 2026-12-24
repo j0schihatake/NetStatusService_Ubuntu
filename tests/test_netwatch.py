@@ -44,26 +44,31 @@ class SocketTests(unittest.TestCase):
 
 
 class LogTests(unittest.TestCase):
-    def test_month_cleanup_only_removes_old_owned_log_names(self):
+    def test_cleanup_explicit_and_never_on_write(self):
+        import datetime as dt
+        import os
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for name in ('events-2026-11.jsonl', 'events-2026-11.jsonl.1',
-                         'events-2026-12.jsonl', 'events-2027-01.jsonl', 'notes.txt', 'firewall.json'):
-                (root / name).write_text('keep or delete')
-            log = netwatch.EventLog(root)
-            log.cleanup('2026-12')
-            self.assertFalse((root / 'events-2026-11.jsonl').exists())
-            self.assertFalse((root / 'events-2026-11.jsonl.1').exists())
-            for name in ('events-2026-12.jsonl', 'events-2027-01.jsonl', 'notes.txt', 'firewall.json'):
-                self.assertTrue((root / name).exists())
+            root=Path(directory)
+            now=dt.datetime(2027,1,1,12,tzinfo=dt.timezone.utc)
+            old=root/'events-2026-10-01.jsonl'
+            old.write_text('old')
+            os.utime(old,(0,0))
+            new=root/'events-2026-12-31.jsonl'
+            new.write_text('new')
+            log=netwatch.EventLog(root,clock=lambda:now)
+            log.write('test',{})
+            self.assertTrue(old.exists())
+            log.cleanup()
+            self.assertFalse(old.exists())
+            self.assertTrue(new.exists())
 
     def test_log_is_bounded_and_mode_private(self):
         with tempfile.TemporaryDirectory() as directory:
-            log = netwatch.EventLog(directory, max_bytes=1)
+            log=netwatch.EventLog(directory,max_bytes=1)
             for number in range(6):
-                log.write('test', {'n': number})
-            logs = list(Path(directory).glob('events-*'))
-            self.assertEqual(len(logs), 3)
+                log.write('test',{'n':number})
+            logs=list(Path(directory).glob('events-*'))
+            self.assertEqual(len(logs),6)
             self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in logs))
 
 

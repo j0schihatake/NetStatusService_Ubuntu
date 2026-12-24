@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import gzip
+import hashlib
 import ipaddress
 import json
 import math
@@ -31,7 +32,7 @@ MAX_LINE_BYTES = 256 * 1024
 DEFAULT_HISTORY_BUDGET = 256 * 1024 * 1024
 KNOWN_EVENT_KINDS = frozenset({'started', 'stopped', 'listeners', 'possible_inbound',
     'remote_sessions', 'services', 'active_remote_services', 'firewall',
-    'socket_collection_error', 'security_collection_error'})
+    'socket_collection_error', 'security_collection_error', 'confirmed_remote_service'})
 LEGACY_EVENT_KINDS = {
     'START': 'started', 'STOP': 'stopped', 'BASELINE': 'baseline', 'HEARTBEAT': 'heartbeat',
     'ROTATE': 'rotation', 'INBOUND': 'possible_inbound', 'SYN-RECV': 'syn_received',
@@ -141,7 +142,6 @@ class EventLog:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.max_bytes = max_bytes
         self.clock = clock
-        self.pruned_day = None
 
     @contextmanager
     def directory_fd(self):
@@ -206,7 +206,6 @@ class EventLog:
                     os.unlink(name, dir_fd=fd)
             except FileNotFoundError:
                 continue
-        self.pruned_day = now.date()
 
     def cleanup(self):
         now = self.clock().astimezone(dt.timezone.utc)
@@ -221,13 +220,6 @@ class EventLog:
         if len(payload) > MAX_LINE_BYTES:
             raise ValueError('NetWatch event exceeds the maximum record size')
         with self.directory_fd() as fd, self.locked(fd):
-            # The independently scheduled cleanup covers long periods without
-            # events; make a second attempt on the next write after an error.
-            if self.pruned_day != now.date():
-                try:
-                    self._prune(fd, now)
-                except OSError as exc:
-                    print('NetWatch retention cleanup failed: ' + type(exc).__name__, file=sys.stderr)
             base = f'events-{now.date().isoformat()}.jsonl'
             for index in range(100000):
                 path = base if index == 0 else base + f'.{index}'
@@ -449,12 +441,35 @@ def firewall_snapshot(path='/run/netwatch/firewall.json', now=None):
         return {'state': 'unknown', 'reason': 'Cannot validate privileged firewall snapshot'}
 
 
+def notified_units(path='/var/log/processwatch-agent/notified-remote-units.json', now=None):
+    """Match only root-owned, fresh, explicitly alerted unit starts.
+    No marker, permission failure or uncertainty must suppress an alert.
+    """
+    now=time.time() if now is None else now
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'r',encoding='utf-8') as f:
+            st=os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022 or st.st_size>4096:
+                return set()
+            data=json.load(f)
+        if not isinstance(data,dict):
+            return set()
+        return {k for k,t in data.items() if isinstance(k,str) and type(t) in (float,int) and math.isfinite(t) and 0<=now-t<=90}
+    except (OSError,ValueError,TypeError):
+        return set()
+
+
 class Monitor:
-    def __init__(self, log, notifications=True):
+    def __init__(self, log, notifications=True, sound=True, volume=70, repeat=60, sound_categories=None):
         self.log = log
         self.notifications = notifications
         self.previous = {}
-        self.last_notice = -1000.0
+        self.last_notice = {}
+        self.sound=sound
+        self.volume=volume
+        self.repeat=repeat
+        self.sound_categories=sound_categories or set()
         self.last_log_error = -1000.0
 
     def update(self, category, value, level='info', notice=None):
@@ -463,14 +478,22 @@ class Monitor:
         if not self.persist(category, value, level):
             return
         self.previous[category] = value
-        if notice and self.notifications and time.monotonic() - self.last_notice >= 60:
-            self.last_notice = time.monotonic()
-            try:
-                subprocess.run(['/usr/bin/notify-send', '-a', 'Netwatch', '-t', '5000',
-                                'Netwatch: проверь подключение', notice],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+        if notice and self.notifications:
+            now=time.monotonic()
+            key=(category,hashlib.sha256(json.dumps(value,sort_keys=True,default=str).encode()).hexdigest())
+            self.last_notice={k:v for k,v in self.last_notice.items() if now-v<self.repeat}
+            if now-self.last_notice.get(key,-100000)>=self.repeat:
+                self.last_notice[key]=now
+                try:
+                    subprocess.run(['/usr/bin/notify-send','-a','Netwatch','-u','critical' if level=='critical' else 'normal','-t','5000',
+                                    'Netwatch: изменение сети',notice],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3)
+                except (OSError,subprocess.TimeoutExpired):
+                    pass
+                if level=='critical' and self.sound and os.geteuid()!=0 and (not self.sound_categories or category in self.sound_categories):
+                    try:
+                        subprocess.run(['/usr/bin/paplay','--volume='+str(round(65536*self.volume/100)),'/usr/share/sounds/freedesktop/stereo/dialog-warning.oga'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3)
+                    except (OSError,subprocess.TimeoutExpired):
+                        pass
 
     def persist(self, category, value, level='info'):
         try:
@@ -487,23 +510,35 @@ class Monitor:
         rows = parse_sockets(command(['/usr/bin/ss', '-H', '-a', '-t', '-u', '-n']))
         listeners = sorted(exposed_listeners(rows))
         previous = set(tuple(x) for x in self.previous.get('listeners', []))
-        dangerous = [x for x in listeners if x[2] in KNOWN_REMOTE_PORTS and x not in previous]
-        self.update('listeners', listeners, 'warning' if listeners else 'info',
-                    'Открыт слушающий сокет удалённого доступа. Проверь журнал Netwatch.' if dangerous else None)
+        # TCP LISTEN is a socket state; UDP bindings are not proof of a server.
+        dangerous = [x for x in listeners if (x[0]=='tcp' or x[2] in KNOWN_REMOTE_PORTS) and x not in previous]
+        self.update('listeners', listeners, 'critical' if dangerous else 'info',
+                    'Новый нелокальный слушатель: '+', '.join('%s/%s'%(x[0],x[2]) for x in dangerous[:20]) + ('; ещё: '+str(len(dangerous)-20) if len(dangerous)>20 else '') if dangerous else None)
         incoming = sorted(possible_inbound(rows))
-        self.update('possible_inbound', incoming, 'warning' if incoming else 'info',
-                    'Соединение совпало с локальным слушающим TCP-портом. Это требует проверки, но не доказывает взлом.' if incoming else None)
+        new_incoming=set(incoming)-set(tuple(x) for x in self.previous.get('possible_inbound',[]))
+        self.update('possible_inbound', incoming, 'critical' if new_incoming else 'info',
+                    'Новое возможное входящее TCP-соединение. Направление не доказано; подробности в журнале.' if new_incoming else None)
 
     def security(self):
         sessions = remote_sessions()
-        self.update('remote_sessions', sessions, 'warning' if sessions else 'info',
-                    'Обнаружен удалённый сеанс входа. Проверь журнал Netwatch.' if sessions else None)
+        previous_sessions={x.get('session') for x in self.previous.get('remote_sessions',[])}
+        new_sessions={x.get('session') for x in sessions}-previous_sessions
+        self.update('remote_sessions', sessions, 'critical' if new_sessions else 'info',
+                    'Обнаружен новый удалённый сеанс входа. Проверь журнал Netwatch.' if new_sessions else None)
         services = service_states()
         active = sorted(k for k, v in services.items() if v.get('ActiveState') == 'active' and
                         not k.endswith(('ufw.service', 'local-access-guard.service')))
         self.update('services', services)
-        self.update('active_remote_services', active, 'warning' if active else 'info',
-                    'Запущена служба удалённого доступа: ' + ', '.join(active) if active else None)
+        newly_active=set(active)-set(self.previous.get('active_remote_services',[]))
+        # A recently delivered ProcessWatch request for this exact unit can be
+        # followed by a log-only confirmation. A baseline, unknown match,
+        # listener, and remote session always remain independent observations.
+        matched=notified_units() & newly_active if 'active_remote_services' in self.previous else set()
+        uncovered=newly_active-matched
+        if matched:
+            self.persist('confirmed_remote_service', sorted(matched), 'critical')
+        self.update('active_remote_services', active, 'critical' if newly_active else 'info',
+                    'Запущена служба удалённого доступа: '+', '.join(sorted(uncovered)) if uncovered else None)
         firewall = firewall_snapshot()
         state = firewall['state']
         notice = None
@@ -511,7 +546,7 @@ class Monitor:
             notice = 'Проверка firewall обнаружила отклонение. Смотри журнал Netwatch.'
         elif state in ('unknown', 'stale', 'untrusted'):
             notice = 'Полная проверка firewall недоступна или устарела. Это не подтверждение закрытой сети.'
-        self.update('firewall', firewall, 'info' if state == 'local_checks_passed' else 'warning', notice)
+        self.update('firewall', firewall, 'critical' if state=='attention' else 'info' if state=='local_checks_passed' else 'warning', notice)
 
 
 def main(argv=None):
@@ -530,6 +565,10 @@ def main(argv=None):
     parser.add_argument('--budget-mib', type=int, default=256)
     parser.add_argument('--alert', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--no-notify', action='store_true')
+    parser.add_argument('--no-sound', action='store_true')
+    parser.add_argument('--sound-categories',default='',help='Comma-separated event categories; empty means all critical')
+    parser.add_argument('--alert-volume', type=int, default=70, choices=range(1,101), metavar='1..100')
+    parser.add_argument('--alert-repeat', type=int, default=60, choices=range(1,601), metavar='1..600')
     args = parser.parse_args(argv)
     if not math.isfinite(args.interval) or not 1 <= args.interval <= 60:
         parser.error('interval must be 1..60 seconds')
@@ -565,7 +604,7 @@ def main(argv=None):
         stop = threading.Event()
         for signum in (signal.SIGTERM, signal.SIGINT):
             signal.signal(signum, lambda *_: stop.set())
-        monitor = Monitor(log, not args.no_notify)
+        monitor = Monitor(log,not args.no_notify,not args.no_sound,args.alert_volume,args.alert_repeat,set(filter(None,args.sound_categories.split(','))))
         monitor.persist('started', {'interval': args.interval, 'implementation': 'python-netwatch',
                               'limitations': 'No intrusion-free guarantee; no external reachability test'})
         print('Netwatch started; state changes only; full firewall status requires root audit', flush=True)
