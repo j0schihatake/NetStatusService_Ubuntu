@@ -1,0 +1,21 @@
+[Unit]
+Description=Netwatch — журнал подключений
+ConditionPathIsDirectory=%h/Program/Netwatch
+ConditionFileNotEmpty=%h/Program/Netwatch/netwatch.sh
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Program/Netwatch
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/netwatch
+ExecStart=/bin/bash %h/Program/Netwatch/netwatch.sh %h/.local/state/netwatch 3
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

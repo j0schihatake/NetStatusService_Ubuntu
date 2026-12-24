@@ -1,0 +1,7 @@
+[Unit]
+Description=Netwatch — удалить журналы прошлых месяцев
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/Program/Netwatch/netwatch.py --cleanup --log-dir %h/.local/state/netwatch
+UMask=0077

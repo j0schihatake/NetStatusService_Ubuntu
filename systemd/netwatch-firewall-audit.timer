@@ -1,0 +1,11 @@
+[Unit]
+Description=Netwatch — audit firewall once per minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=netwatch-firewall-audit.service
+
+[Install]
+WantedBy=timers.target

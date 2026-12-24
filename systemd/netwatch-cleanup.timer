@@ -1,0 +1,11 @@
+[Unit]
+Description=Netwatch — ежемесячная очистка журналов
+
+[Timer]
+OnCalendar=monthly
+Persistent=true
+AccuracySec=1min
+Unit=netwatch-cleanup.service
+
+[Install]
+WantedBy=timers.target

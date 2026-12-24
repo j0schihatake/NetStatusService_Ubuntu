@@ -1,0 +1,6 @@
+[Unit]
+Description=Netwatch — сетевое наблюдение и обслуживание журналов
+Wants=netwatch.service netwatch-cleanup.timer
+
+[Install]
+WantedBy=default.target
