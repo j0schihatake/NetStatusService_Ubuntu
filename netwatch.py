@@ -32,7 +32,7 @@ MAX_LINE_BYTES = 256 * 1024
 DEFAULT_HISTORY_BUDGET = 256 * 1024 * 1024
 KNOWN_EVENT_KINDS = frozenset({'started', 'stopped', 'listeners', 'possible_inbound',
     'remote_sessions', 'services', 'active_remote_services', 'firewall',
-    'socket_collection_error', 'security_collection_error', 'confirmed_remote_service'})
+    'socket_collection_error', 'security_collection_error', 'confirmed_remote_service','network_routes','network_dns','network_forwarding','network_proxy','network_configuration_unavailable'})
 LEGACY_EVENT_KINDS = {
     'START': 'started', 'STOP': 'stopped', 'BASELINE': 'baseline', 'HEARTBEAT': 'heartbeat',
     'ROTATE': 'rotation', 'INBOUND': 'possible_inbound', 'SYN-RECV': 'syn_received',
@@ -441,6 +441,34 @@ def firewall_snapshot(path='/run/netwatch/firewall.json', now=None):
         return {'state': 'unknown', 'reason': 'Cannot validate privileged firewall snapshot'}
 
 
+NETWORK_QUERIES={
+ 'network_routes': (['/usr/bin/ip','-j','route','show','table','all'],['/usr/bin/ip','-j','-6','route','show','table','all'],['/usr/bin/ip','-j','rule','show'],['/usr/bin/ip','-j','-6','rule','show']),
+ 'network_dns': (['/usr/bin/resolvectl','dns'],['/usr/bin/resolvectl','domain'],['/usr/bin/resolvectl','default-route']),
+ 'network_forwarding': (['/usr/sbin/sysctl','-n','net.ipv4.ip_forward','net.ipv6.conf.all.forwarding'],),
+ 'network_proxy': (['/usr/bin/gsettings','get','org.gnome.system.proxy','mode'],['/usr/bin/gsettings','get','org.gnome.system.proxy','autoconfig-url'],*tuple(['/usr/bin/gsettings','get','org.gnome.system.proxy.'+scheme,key] for scheme in ('http','https','ftp','socks') for key in ('host','port'))),
+}
+def network_config():
+    """Local read-only snapshot; persist digests, never command output or proxy credentials."""
+    result={}
+    for category,queries in NETWORK_QUERIES.items():
+        try:
+            values=[]
+            for argv in queries:
+                text=command(argv)
+                if category=='network_routes':
+                    rows=json.loads(text)
+                    if not isinstance(rows,list):
+                        raise ValueError('bad route data')
+                    normalized=[{k:v for k,v in row.items() if k not in {'expires','cache','used','age','lastuse','error'}} for row in rows]
+                    values.append(sorted(json.dumps(row,sort_keys=True) for row in normalized))
+                else:
+                    values.append(text.strip())
+            result[category]=hashlib.sha256(json.dumps(values,sort_keys=True).encode()).hexdigest()
+        except (OSError,ValueError,TypeError,AttributeError,RuntimeError,subprocess.TimeoutExpired):
+            result[category]=None
+    return result
+
+
 def notified_units(path='/var/log/processwatch-agent/notified-remote-units.json', now=None):
     """Match only root-owned, fresh, explicitly alerted unit starts.
     No marker, permission failure or uncertainty must suppress an alert.
@@ -461,7 +489,7 @@ def notified_units(path='/var/log/processwatch-agent/notified-remote-units.json'
 
 
 class Monitor:
-    def __init__(self, log, notifications=True, sound=True, volume=70, repeat=60, sound_categories=None):
+    def __init__(self, log, notifications=True, sound=True, volume=70, repeat=60, sound_categories=None, repeats=2):
         self.log = log
         self.notifications = notifications
         self.previous = {}
@@ -470,6 +498,7 @@ class Monitor:
         self.volume=volume
         self.repeat=repeat
         self.sound_categories=sound_categories or set()
+        self.repeats=repeats
         self.last_log_error = -1000.0
 
     def update(self, category, value, level='info', notice=None):
@@ -491,7 +520,15 @@ class Monitor:
                     pass
                 if level=='critical' and self.sound and os.geteuid()!=0 and (not self.sound_categories or category in self.sound_categories):
                     try:
-                        subprocess.run(['/usr/bin/paplay','--volume='+str(round(65536*self.volume/100)),'/usr/share/sounds/freedesktop/stereo/dialog-warning.oga'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3)
+                        sound_path='/usr/share/sounds/Yaru/stereo/dialog-warning.oga'
+                        if not Path(sound_path).is_file():
+                            sound_path='/usr/share/sounds/freedesktop/stereo/dialog-warning.oga'
+                        for index in range(self.repeats):
+                            if index:
+                                time.sleep(0.3)
+                            result=subprocess.run(['/usr/bin/paplay','--volume='+str(round(65536*self.volume/100)),sound_path],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3)
+                            if result.returncode:
+                                break
                     except (OSError,subprocess.TimeoutExpired):
                         pass
 
@@ -547,6 +584,15 @@ class Monitor:
         elif state in ('unknown', 'stale', 'untrusted'):
             notice = 'Полная проверка firewall недоступна или устарела. Это не подтверждение закрытой сети.'
         self.update('firewall', firewall, 'critical' if state=='attention' else 'info' if state=='local_checks_passed' else 'warning', notice)
+        config=network_config()
+        self.update('network_configuration_unavailable',sorted(k for k,v in config.items() if v is None),'warning' if any(v is None for v in config.values()) else 'info')
+        for category,digest in config.items():
+            if digest is None:
+                continue
+            changed=category in self.previous and self.previous[category]!=digest
+            self.update(category,digest,'critical' if changed else 'info',
+                        'Подтверждено изменение: '+category if changed else None)
+
 
 
 def main(argv=None):
@@ -566,6 +612,7 @@ def main(argv=None):
     parser.add_argument('--alert', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--no-notify', action='store_true')
     parser.add_argument('--no-sound', action='store_true')
+    parser.add_argument('--sound-repeats',type=int,default=2,choices=range(1,4))
     parser.add_argument('--sound-categories',default='',help='Comma-separated event categories; empty means all critical')
     parser.add_argument('--alert-volume', type=int, default=70, choices=range(1,101), metavar='1..100')
     parser.add_argument('--alert-repeat', type=int, default=60, choices=range(1,601), metavar='1..600')
@@ -604,7 +651,7 @@ def main(argv=None):
         stop = threading.Event()
         for signum in (signal.SIGTERM, signal.SIGINT):
             signal.signal(signum, lambda *_: stop.set())
-        monitor = Monitor(log,not args.no_notify,not args.no_sound,args.alert_volume,args.alert_repeat,set(filter(None,args.sound_categories.split(','))))
+        monitor = Monitor(log,not args.no_notify,not args.no_sound,args.alert_volume,args.alert_repeat,set(filter(None,args.sound_categories.split(','))),args.sound_repeats)
         monitor.persist('started', {'interval': args.interval, 'implementation': 'python-netwatch',
                               'limitations': 'No intrusion-free guarantee; no external reachability test'})
         print('Netwatch started; state changes only; full firewall status requires root audit', flush=True)
