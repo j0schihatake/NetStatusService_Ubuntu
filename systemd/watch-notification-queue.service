@@ -1,0 +1,16 @@
+[Unit]
+Description=Shared ProcessWatch and NetWatch user notification queue
+After=dbus.service
+ConditionUser=!root
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I %h/.local/lib/watch-notification-queue/watch_queue.py --broker
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

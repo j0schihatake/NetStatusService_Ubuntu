@@ -116,3 +116,7 @@ bash uninstall-service.sh
 ## Лицензия
 
 MIT
+
+## Shared notification queue
+
+See [NOTIFICATION-QUEUE.md](NOTIFICATION-QUEUE.md) for the new Python candidate and separate deployment instructions. Do not install until verified and explicitly approved.

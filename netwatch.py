@@ -7,6 +7,8 @@ import datetime as dt
 import fcntl
 import gzip
 import hashlib
+import importlib.util
+import pwd
 import ipaddress
 import json
 import math
@@ -488,10 +490,20 @@ def notified_units(path='/var/log/processwatch-agent/notified-remote-units.json'
         return set()
 
 
+def queue_module():
+    # NetWatch's installed release runs python3 -I.
+    spec=importlib.util.spec_from_file_location('watch_queue',Path(__file__).with_name('watch_queue.py'))
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class Monitor:
-    def __init__(self, log, notifications=True, sound=True, volume=70, repeat=60, sound_categories=None, repeats=2):
+    def __init__(self, log, notifications=True, sound=True, volume=70, repeat=60, sound_categories=None, repeats=2, outbox=None, queue_api=None):
         self.log = log
         self.notifications = notifications
+        self.outbox=outbox
+        self.queue_api=queue_api
         self.previous = {}
         self.last_notice = {}
         self.sound=sound
@@ -513,24 +525,18 @@ class Monitor:
             self.last_notice={k:v for k,v in self.last_notice.items() if now-v<self.repeat}
             if now-self.last_notice.get(key,-100000)>=self.repeat:
                 self.last_notice[key]=now
-                try:
-                    subprocess.run(['/usr/bin/notify-send','-a','Netwatch','-u','critical' if level=='critical' else 'normal','-t','5000',
-                                    'Netwatch: изменение сети',notice],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3)
-                except (OSError,subprocess.TimeoutExpired):
-                    pass
-                if level=='critical' and self.sound and os.geteuid()!=0 and (not self.sound_categories or category in self.sound_categories):
+                if self.outbox is not None:
                     try:
-                        sound_path='/usr/share/sounds/Yaru/stereo/dialog-warning.oga'
-                        if not Path(sound_path).is_file():
-                            sound_path='/usr/share/sounds/freedesktop/stereo/dialog-warning.oga'
-                        for index in range(self.repeats):
-                            if index:
-                                time.sleep(0.3)
-                            result=subprocess.run(['/usr/bin/paplay','--volume='+str(round(65536*self.volume/100)),sound_path],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3)
-                            if result.returncode:
-                                break
-                    except (OSError,subprocess.TimeoutExpired):
-                        pass
+                        event=self.queue_api.make_event(
+                            'Netwatch','Netwatch: изменение сети',notice,
+                            critical=level=='critical',
+                            sound=self.sound and os.geteuid()!=0 and
+                                  (not self.sound_categories or category in self.sound_categories),
+                            volume=self.volume,repeats=self.repeats,key=key[1])
+                        self.outbox.submit(event)
+                    except (OSError,ValueError,TypeError) as exc:
+                        print('Notification intent failed; event log preserved: '+type(exc).__name__,
+                              file=sys.stderr)
 
     def persist(self, category, value, level='info'):
         try:
@@ -651,29 +657,43 @@ def main(argv=None):
         stop = threading.Event()
         for signum in (signal.SIGTERM, signal.SIGINT):
             signal.signal(signum, lambda *_: stop.set())
-        monitor = Monitor(log,not args.no_notify,not args.no_sound,args.alert_volume,args.alert_repeat,set(filter(None,args.sound_categories.split(','))),args.sound_repeats)
-        monitor.persist('started', {'interval': args.interval, 'implementation': 'python-netwatch',
-                              'limitations': 'No intrusion-free guarantee; no external reachability test'})
-        print('Netwatch started; state changes only; full firewall status requires root audit', flush=True)
-        next_security = 0
-        while not stop.is_set():
+        outbox = module = None
+        if not args.no_notify:
             try:
-                monitor.sockets()
-                monitor.update('socket_collection_error', None)
-            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-                monitor.update('socket_collection_error', str(error), 'warning')
-            if time.monotonic() >= next_security:
+                module=queue_module()
+                outbox=module.Outbox(log.directory/'notification-outbox.sqlite3',
+                                     pwd.getpwuid(os.geteuid()))
+            except (OSError,ImportError,ValueError) as exc:
+                print('Notification queue unavailable; capture continues: '+type(exc).__name__,file=sys.stderr)
+        monitor = Monitor(log,not args.no_notify,not args.no_sound,args.alert_volume,args.alert_repeat,
+                          set(filter(None,args.sound_categories.split(','))),args.sound_repeats,
+                          outbox=outbox,queue_api=module)
+        try:
+            monitor.persist('started', {'interval': args.interval, 'implementation': 'python-netwatch',
+                                  'limitations': 'No intrusion-free guarantee; no external reachability test'})
+            print('Netwatch started; state changes only; full firewall status requires root audit', flush=True)
+            next_security = 0
+            while not stop.is_set():
                 try:
-                    monitor.security()
-                    monitor.update('security_collection_error', None)
+                    monitor.sockets()
+                    monitor.update('socket_collection_error', None)
                 except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-                    monitor.update('security_collection_error', str(error), 'warning')
-                next_security = time.monotonic() + 30
-            if args.once:
-                print(json.dumps(monitor.previous, ensure_ascii=False, indent=2))
-                return 0
-            stop.wait(args.interval)
-        monitor.persist('stopped', {})
+                    monitor.update('socket_collection_error', str(error), 'warning')
+                if time.monotonic() >= next_security:
+                    try:
+                        monitor.security()
+                        monitor.update('security_collection_error', None)
+                    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                        monitor.update('security_collection_error', str(error), 'warning')
+                    next_security = time.monotonic() + 30
+                if args.once:
+                    print(json.dumps(monitor.previous, ensure_ascii=False, indent=2))
+                    return 0
+                stop.wait(args.interval)
+            monitor.persist('stopped', {})
+        finally:
+            if outbox is not None:
+                outbox.close()
     return 0
 
 
