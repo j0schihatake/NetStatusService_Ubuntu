@@ -27,6 +27,24 @@ class Alerts(unittest.TestCase):
             self.assertTrue(mon.outbox.submit.call_args.args[0]['sound'])
         self.assertEqual(len(log.events),2)
 
+    def test_disk_events_outlive_notification_dedup_and_delivery_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = m.EventLog(directory)
+            mon = self.make_monitor(log, sound=False)
+            with patch.object(m.time, 'monotonic', return_value=125):
+                mon.update('listeners', ['one'], 'critical', 'new socket')
+                mon.update('listeners', [], 'info')
+                mon.update('listeners', ['one'], 'critical', 'new socket')
+                self.assertEqual(mon.outbox.submit.call_count, 1)
+                mon.outbox.submit.side_effect = OSError('synthetic queue unavailable')
+                mon.update('listeners', ['two'], 'warning', 'queue unavailable')
+            paths = list(Path(directory).glob('events-*.jsonl'))
+            rows = [json.loads(line) for p in paths for line in p.read_text().splitlines()]
+            self.assertEqual([(r['level'], r['details']) for r in rows], [
+                ('critical', ['one']), ('info', []),
+                ('critical', ['one']), ('warning', ['two']),
+            ])
+
     def test_root_never_plays_sound(self):
         with patch.object(m.os,'geteuid',return_value=0),patch.object(m.subprocess,'run') as run:
             mon=self.make_monitor(Log())

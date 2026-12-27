@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Opt-in integration test, MUST run under fresh dbus-run-session.
 Uses only a fake notification daemon and fake GNOME lock service.
-Waits for the actual 60 second deadline (roughly 65 seconds total).
+Waits for the actual 30 second deadline (roughly 35 seconds total).
 """
 import dbus
 import dbus.service
@@ -140,11 +140,11 @@ def integration():
             finish(broker);wait_for(lambda:not bus.name_has_owner(Q),5,'broker released name')
             broker=start_broker()
             time.sleep(1.2);assert len(snapshot())==2,'broker restart duplicated notice'
-            wait_for(lambda:len(snapshot())>=4,65,'real 60-second timeout and next notice')
+            wait_for(lambda:len(snapshot())>=4,35,'real 30-second timeout and next notice')
             events=snapshot()
             assert events[2]['op']=='close' and events[2]['id']==first['id']
             elapsed=events[2]['t']-first['t']
-            assert 59.9<=elapsed<=62.0,elapsed
+            assert 29.9<=elapsed<=32.0,elapsed
             assert events[3]['app']=='Netwatch' and events[3]['urgency']==1
             d.TestDismiss();wait_for(lambda:len(snapshot())>=6,5,'manual dismissal advanced queue')
             assert snapshot()[5]['app']=='ProcessWatch'

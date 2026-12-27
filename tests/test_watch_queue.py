@@ -53,14 +53,14 @@ class QueueTests(unittest.TestCase):
     def add(self,source='ProcessWatch',body='example',**kw):
         e=q.make_event(source,'Notice',body,**kw)
         self.store.submit([e]);return e
-    def test_fifo_both_producers_exact_60_seconds(self):
+    def test_fifo_both_producers_exact_30_seconds(self):
         p=self.add(critical=True,sound=True);n=self.add('Netwatch')
         self.engine.tick();nid=self.store.active()['nid']
         self.assertEqual(len(self.desktop.active),1)
         self.assertEqual(len(self.sounds),1)
-        self.now=59.999;self.engine.tick()
+        self.now=29.999;self.engine.tick()
         self.assertEqual(len(self.desktop.operations),1)
-        self.now=60;self.engine.tick()
+        self.now=30;self.engine.tick()
         self.assertEqual(self.desktop.operations[1],('close',nid))
         self.assertEqual(self.desktop.operations[2][1],'Netwatch')
         self.assertEqual(self.store.submit([p])[0]['state'],'closed')
@@ -79,17 +79,17 @@ class QueueTests(unittest.TestCase):
         a=self.add();b=self.add();self.store.submit([a,b])
         self.engine.tick();nid=self.store.active()['nid']
         self.assertEqual(self.desktop.operations[0][-2],2)
-        self.now=40;self.add();self.engine.tick()
+        self.now=20;self.add();self.engine.tick()
         self.assertEqual(self.desktop.operations[-1],('show','ProcessWatch',nid,3,nid))
-        self.assertEqual(self.store.active()['deadline'],60)
-        self.now=60;self.engine.tick();self.assertIsNone(self.store.active())
+        self.assertEqual(self.store.active()['deadline'],30)
+        self.now=30;self.engine.tick();self.assertIsNone(self.store.active())
     def test_restart_recovers_same_notification_and_fifo(self):
         self.add();n=self.add('Netwatch');self.engine.tick()
         old=self.store.active()['nid'];self.store.close_db()
         self.store=q.QueueStore(self.path)
         self.engine=q.NotificationEngine(self.store,self.desktop,clock=lambda:self.now)
-        self.now=59;self.engine.tick();self.assertEqual(len(self.desktop.operations),1)
-        self.now=60;self.engine.tick();self.assertEqual(self.desktop.operations[1],('close',old))
+        self.now=29;self.engine.tick();self.assertEqual(len(self.desktop.operations),1)
+        self.now=30;self.engine.tick();self.assertEqual(self.desktop.operations[1],('close',old))
         self.assertEqual(self.store.submit([n])[0]['state'],'active')
     def test_lock_and_no_gui_keep_unprocessed(self):
         p=self.add();self.desktop.lock=True;self.engine.tick()
@@ -102,10 +102,10 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.desktop.operations[-1],('close',nid))
         self.assertEqual(self.store.submit([p])[0]['state'],'pending')
         self.desktop.lock=False;self.now=500;self.engine.tick()
-        self.assertEqual(self.store.active()['deadline'],560)
+        self.assertEqual(self.store.active()['deadline'],530)
     def test_close_failure_does_not_show_next(self):
         self.add();self.add('Netwatch');self.engine.tick()
-        self.desktop.fail=True;self.now=60;self.engine.tick()
+        self.desktop.fail=True;self.now=30;self.engine.tick()
         self.assertEqual(len(self.desktop.operations),1)
         self.desktop.fail=False;self.engine.tick()
         self.assertEqual(self.desktop.operations[-1][1],'Netwatch')
@@ -123,7 +123,7 @@ class QueueTests(unittest.TestCase):
         self.desktop.owner='new-bus|:1.2';self.engine.tick()
         self.assertEqual(self.desktop.operations[-1][1],'ProcessWatch')
     def test_retention_only_closed(self):
-        self.add();self.engine.tick();self.now=60;self.engine.tick()
+        self.add();self.engine.tick();self.now=30;self.engine.tick()
         p=self.add('Netwatch');self.store.prune_closed(999999)
         self.assertEqual(self.store.submit([p])[0]['state'],'pending')
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM groups').fetchone()[0],1)
